@@ -1,11 +1,27 @@
 // Service worker do painel: guarda a "casca" (HTML/CSS/JS) para o celular abrir o portao
 // mesmo com o PC desligado; quando o PC volta, o WebSocket reconecta sozinho.
-const CACHE = 'painel-v13';
-const CASCA = ['/', '/static/style.css', '/static/app.js', '/static/vendel.js', '/static/manifest.json', '/static/icone-192.png', '/static/icone-512.png'];
+const CACHE = 'painel-v15';
+const CASCA = [
+  '/',
+  '/static/style.css',
+  '/static/app.js',
+  '/static/hands.js',
+  '/static/vendel-fisica.js',
+  '/static/vendel-cenas.js',
+  '/static/vendel-render.js',
+  '/static/vendel.js',
+  '/static/manifest.json',
+  '/static/icone-192.png',
+  '/static/icone-512.png'
+];
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(CASCA)).catch(() => {}));
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => Promise.allSettled(CASCA.map((u) => c.add(u))))
+      .catch(() => {})
+  );
 });
 
 self.addEventListener('activate', (e) => {
