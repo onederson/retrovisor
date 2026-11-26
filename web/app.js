@@ -269,6 +269,7 @@
     const toast = document.getElementById('toast-alerta');
     if (!toast) return;
     toast.textContent = msg || '';
+    if (window.GuardaOLED) window.GuardaOLED.atividade(); // aviso novo: a tela volta a luz cheia
     toast.className = 'toast-alerta visivel' + (ok === false ? ' falha' : '');
     if (temporizadorToast) clearTimeout(temporizadorToast);
     temporizadorToast = setTimeout(() => {
@@ -1445,6 +1446,7 @@
     atualizarBloqueio(dados.bloqueio);
     if (dados.gestos) atualizarGestos(dados.gestos);
     if (window.Vendel) window.Vendel.atualizar(dados.mini, dados); // tela 8 (web/vendel.js)
+    if (window.GuardaOLED && dados.mini) window.GuardaOLED.pcParado(dados.mini.pc_parado_s); // web/oled.js
 
     // Estado do microfone
     if (dados.mic_mudo !== undefined) {
@@ -1764,6 +1766,17 @@
     try { socketAtivo.send(JSON.stringify(obj)); } catch (e) {}
   };
 
+  window.painelHands = {
+    comToken,
+    exibirToast,
+    navegarPaginaRelativa,
+    executarAcao,
+    enviarComandoMidia,
+    enviarVolumeThrottled,
+    abrirSeletorApp,
+    alternarGestos: () => { const b = document.getElementById('botao-gestos'); if (b) b.click(); }
+  };
+
   async function inicializarApiBateria() {
     if ('getBattery' in navigator) {
       try {
@@ -1802,14 +1815,15 @@
     }
   });
 
-  // Pixel shift anti burn-in a cada 5 min
-  function aplicarPixelShift() {
-    const deslocamentos = [-2, -1, 0, 1, 2];
-    const dx = deslocamentos[Math.floor(Math.random() * deslocamentos.length)];
-    const dy = deslocamentos[Math.floor(Math.random() * deslocamentos.length)];
-    document.body.style.transform = `translate(${dx}px, ${dy}px)`;
-  }
-  setInterval(aplicarPixelShift, 5 * 60 * 1000);
+  // Anti burn-in: fica todo em web/oled.js (Guarda-OLED)
+  // PC fora (bloqueado, desligado, suspenso, sem conexao ou monitor apagado): o celular fica preto total.
+  // Enquanto o PC liga pelo painel (boot), a tela fica acesa para mostrar o progresso.
+  setInterval(() => {
+    if (!window.GuardaOLED) return;
+    const videoApagado = document.getElementById('tela-video')?.classList.contains('ativa');
+    const fora = !portaoConectado || pcBloqueado || !!pcSaindoDesde || !!videoApagado;
+    window.GuardaOLED.pcFora(fora && !boot);
+  }, 1000);
 
   // Tela de Energia (botao circular gigante de liga/desliga com opcoes verticais)
   function inicializarTelaEnergia() {
@@ -2577,6 +2591,7 @@
   // Controle por gestos pela camera frontal do S10+ (via servidor)
   let ultimoSeqGestos = null;
   let gestosAtivo = false;
+  let navDestinoPag = null;
 
   function navegarPaginaRelativa(delta) {
     const container = document.getElementById('container-horizontal');
@@ -2584,8 +2599,14 @@
     const telas = container.querySelectorAll('.tela');
     if (!telas.length) return;
     const largura = container.clientWidth || window.innerWidth;
-    const atual = Math.round(container.scrollLeft / largura);
+    // Durante a rolagem suave o scrollLeft ainda mostra a tela antiga: dois gestos rapidos
+    // contam a partir do destino anterior, nao da posicao no meio do caminho.
+    const agora = performance.now();
+    const atual = (navDestinoPag && agora - navDestinoPag.t < 900)
+      ? navDestinoPag.idx
+      : Math.round(container.scrollLeft / largura);
     const destino = Math.max(0, Math.min(telas.length - 1, atual + delta));
+    navDestinoPag = { idx: destino, t: agora };
     if (destino === atual) {
       exibirToast(delta > 0 ? 'Última tela' : 'Primeira tela', true);
       return;
@@ -2596,6 +2617,198 @@
     exibirToast(`${delta > 0 ? '→' : '←'} ${titulo}`, true);
     if (socketAtivo && socketAtivo.readyState === WebSocket.OPEN) {
       try { socketAtivo.send(JSON.stringify({ tipo: 'toque' })); } catch (e) {}
+    }
+  }
+
+  // ---- Controle de TV com a mao ----
+  // Fora da selecao: esquerda/direita trocam de pagina; "fechar a mao" numa tela com botoes
+  // trava os gestos nela (modo selecao). Na selecao: as 4 direcoes pulam de botao em botao
+  // e "fechar a mao" abre o botao em destaque. Sai sozinho apos 20 s parado, ou ao tocar na tela.
+  const SelecaoTV = { ativo: false, tela: null, foco: null, timer: null };
+  const SELECAO_TV_TIMEOUT_MS = 20000;
+
+  function garantirEstiloSelecaoTV() {
+    if (document.getElementById('estilo-selecao-tv')) return;
+    const st = document.createElement('style');
+    st.id = 'estilo-selecao-tv';
+    st.textContent = `
+      .botao-stream.foco-tv { outline: 3px solid #3fa7d6; outline-offset: 4px; transform: scale(1.07);
+        box-shadow: 0 0 22px rgba(63,167,214,.45); z-index: 2; transition: transform .12s ease-out, box-shadow .12s ease-out; }
+      .tela.selecao-tv-ativa .botao-stream:not(.foco-tv) { opacity: .55; transition: opacity .15s; }
+      #aviso-selecao-tv { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 9998;
+        background: #000; border: 1.5px solid #2a6f97; border-radius: 14px; padding: 8px 16px; color: #9fd8ff;
+        font: 600 15px/1.3 system-ui, sans-serif; pointer-events: none; text-align: center; max-width: 92vw; }`;
+    document.head.appendChild(st);
+  }
+
+  function telaAtualTV() {
+    const container = document.getElementById('container-horizontal');
+    if (!container) return null;
+    const telas = container.querySelectorAll('.tela');
+    const largura = container.clientWidth || window.innerWidth;
+    // Logo depois de um gesto de pagina, vale o destino (a rolagem pode nao ter terminado).
+    if (navDestinoPag && performance.now() - navDestinoPag.t < 900) return telas[navDestinoPag.idx] || null;
+    return telas[Math.round(container.scrollLeft / largura)] || null;
+  }
+
+  function botoesSelecionaveis(tela) {
+    if (!tela) return [];
+    return Array.from(tela.querySelectorAll('.botao-stream'))
+      .filter(b => !b.classList.contains('desativado') && b.offsetParent !== null);
+  }
+
+  function focarBotaoTV(btn) {
+    if (SelecaoTV.foco) SelecaoTV.foco.classList.remove('foco-tv');
+    SelecaoTV.foco = btn;
+    if (btn) {
+      btn.classList.add('foco-tv');
+      btn.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+    }
+  }
+
+  // Botao mais proximo na direcao pedida (como o controle da TV). Sem vizinho para os lados,
+  // segue a ordem da grade (fim da linha -> comeco da proxima).
+  function vizinhoTV(atual, direcao, lista) {
+    const r = atual.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    let melhor = null;
+    let melhorNota = Infinity;
+    for (const b of lista) {
+      if (b === atual) continue;
+      const q = b.getBoundingClientRect();
+      const dx = q.left + q.width / 2 - cx;
+      const dy = q.top + q.height / 2 - cy;
+      let principal; let lateral;
+      if (direcao === 'direita') { principal = dx; lateral = Math.abs(dy); }
+      else if (direcao === 'esquerda') { principal = -dx; lateral = Math.abs(dy); }
+      else if (direcao === 'baixo') { principal = dy; lateral = Math.abs(dx); }
+      else { principal = -dy; lateral = Math.abs(dx); }
+      if (principal <= 4) continue;
+      const nota = principal + lateral * 2.5;
+      if (nota < melhorNota) { melhorNota = nota; melhor = b; }
+    }
+    if (!melhor && (direcao === 'direita' || direcao === 'esquerda')) {
+      const i = lista.indexOf(atual);
+      const j = direcao === 'direita' ? i + 1 : i - 1;
+      if (j >= 0 && j < lista.length) melhor = lista[j];
+    }
+    return melhor;
+  }
+
+  function avisoSelecaoTV(texto) {
+    let el = document.getElementById('aviso-selecao-tv');
+    if (!texto) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'aviso-selecao-tv';
+      el.setAttribute('role', 'status');
+      document.body.appendChild(el);
+    }
+    el.textContent = texto;
+  }
+
+  function reiniciarTimerSelecaoTV() {
+    clearTimeout(SelecaoTV.timer);
+    SelecaoTV.timer = setTimeout(() => sairSelecaoTV('Seleção encerrada'), SELECAO_TV_TIMEOUT_MS);
+  }
+
+  function entrarSelecaoTV(tela, lista) {
+    garantirEstiloSelecaoTV();
+    SelecaoTV.ativo = true;
+    SelecaoTV.desde = performance.now();
+    SelecaoTV.tela = tela;
+    tela.classList.add('selecao-tv-ativa');
+    focarBotaoTV(lista[0]);
+    avisoSelecaoTV(estiloGestos === 'apontar'
+      ? '👌 Seleção: aponte para escolher · faça OK com a mão para abrir'
+      : '✊ Seleção: passe a mão para escolher · feche a mão para abrir');
+    reiniciarTimerSelecaoTV();
+  }
+
+  function sairSelecaoTV(msg) {
+    clearTimeout(SelecaoTV.timer);
+    if (SelecaoTV.foco) SelecaoTV.foco.classList.remove('foco-tv');
+    if (SelecaoTV.tela) SelecaoTV.tela.classList.remove('selecao-tv-ativa');
+    SelecaoTV.ativo = false;
+    SelecaoTV.tela = null;
+    SelecaoTV.foco = null;
+    avisoSelecaoTV('');
+    if (msg) exibirToast(msg, true);
+  }
+
+  // Tocar na tela durante a selecao devolve o controle ao toque.
+  document.addEventListener('pointerdown', () => { if (SelecaoTV.ativo) sairSelecaoTV(''); }, true);
+
+  function tratarGestoTV(gesto) {
+    if (window.GuardaOLED) window.GuardaOLED.atividade(); // gesto de mao conta como uso do painel
+    if (SelecaoTV.ativo) {
+      const lista = botoesSelecionaveis(SelecaoTV.tela);
+      if (telaAtualTV() !== SelecaoTV.tela || !lista.length) { sairSelecaoTV(''); return; }
+      if (!SelecaoTV.foco || !lista.includes(SelecaoTV.foco)) focarBotaoTV(lista[0]);
+      if (gesto === 'fechar') {
+        // Logo apos entrar na selecao, um "fechar" repetido e o mesmo gesto contado duas vezes.
+        if (performance.now() - SelecaoTV.desde < 1200) return;
+        const btn = SelecaoTV.foco;
+        const rotulo = (btn.querySelector('.rotulo-tecla') || {}).textContent || '';
+        sairSelecaoTV(rotulo ? `Abrindo ${rotulo}` : '');
+        btn.click();
+        return;
+      }
+      const prox = vizinhoTV(SelecaoTV.foco, gesto, lista);
+      if (prox) focarBotaoTV(prox);
+      reiniciarTimerSelecaoTV();
+      return;
+    }
+    if (gesto === 'esquerda' || gesto === 'direita') {
+      if (estiloGestos === 'apontar') {
+        // Apontar para a direita vai para a pagina da direita (+1); esquerda volta (-1)
+        navegarPaginaRelativa(gesto === 'direita' ? 1 : -1);
+      } else {
+        // Passar a mao para esquerda (como arrastar a tela) avanca (+1); direita volta (-1)
+        navegarPaginaRelativa(gesto === 'esquerda' ? 1 : -1);
+      }
+    } else if (gesto === 'fechar') {
+      const tela = telaAtualTV();
+      const lista = botoesSelecionaveis(tela);
+      if (lista.length) entrarSelecaoTV(tela, lista);
+      else exibirToast('Nada para selecionar nesta tela', true);
+    }
+  }
+
+  // Indicador "para onde estou apontando": seta + barrinha que enche ate o passo
+  // (ou 👌 + barrinha ate o "fechar"). Mostra na hora se a camera entendeu a mao.
+  let estiloGestos = null;
+  const SETAS_APONTAR = { direita: '➡', esquerda: '⬅', cima: '⬆', baixo: '⬇' };
+  function atualizarIndicadorApontar(info) {
+    let el = document.getElementById('indicador-apontar');
+    const mao = info && info.mao;
+    const mostrar = gestosAtivo && estiloGestos === 'apontar' && mao && mao.visivel &&
+      (mao.apontando || mao.pose === 'ok');
+    if (!mostrar) { if (el) el.style.display = 'none'; return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'indicador-apontar';
+      el.setAttribute('aria-hidden', 'true');
+      el.style.cssText = 'position:fixed;left:50%;bottom:58px;transform:translateX(-50%);z-index:9998;'
+        + 'background:#000;border:1.5px solid #2a6f97;border-radius:14px;padding:6px 14px 8px;'
+        + 'color:#9fd8ff;font:700 30px/1 system-ui,sans-serif;text-align:center;pointer-events:none;min-width:64px;';
+      el.innerHTML = '<div class="ia-icone"></div><div style="margin-top:6px;height:5px;background:#0b2233;border-radius:3px;overflow:hidden">'
+        + '<div class="ia-barra" style="height:100%;width:0;background:#3fa7d6"></div></div>';
+      document.body.appendChild(el);
+    }
+    el.style.display = 'block';
+    const ok = mao.pose === 'ok' && !mao.apontando;
+    el.querySelector('.ia-icone').textContent = ok ? '👌' : (SETAS_APONTAR[mao.apontando] || '•');
+    const prog = Math.max(0, Math.min(1, Number(ok ? mao.progresso_fechar : mao.progresso_passo) || 0));
+    el.querySelector('.ia-barra').style.width = `${Math.round(prog * 100)}%`;
+    el.style.borderColor = prog >= 1 ? '#2f8f5b' : '#2a6f97';
+  }
+
+  // Depuracao: conta ao servidor o que a pagina fez com cada gesto (aparece no log do PC).
+  function diagGesto(dados) {
+    if (socketAtivo && socketAtivo.readyState === WebSocket.OPEN) {
+      try { socketAtivo.send(JSON.stringify(Object.assign({ tipo: 'diag_gesto' }, dados))); } catch (e) {}
     }
   }
 
@@ -2620,20 +2833,47 @@
       btn.setAttribute('aria-pressed', gestosAtivo ? 'true' : 'false');
     }
 
+    if (!gestosAtivo && SelecaoTV.ativo) sairSelecaoTV('');
+    if (info.estilo_cursor || (info.config && info.config.estilo_cursor)) {
+      estiloGestos = info.estilo_cursor || info.config.estilo_cursor;
+    }
+    atualizarIndicadorApontar(info);
+
     const seq = Number(info.seq || 0);
+    // Servidor reiniciado: a contagem volta a zero; sem isso a pagina ignoraria todos os gestos.
+    if (ultimoSeqGestos !== null && seq < ultimoSeqGestos) ultimoSeqGestos = seq;
     if (ultimoSeqGestos === null) {
       ultimoSeqGestos = seq;
-      return;
-    }
-    if (seq > ultimoSeqGestos) {
+      diagGesto({ evento: 'inicio', versao: 'apontar-ok-1', seq });
+    } else if (seq > ultimoSeqGestos) {
+      const portaoD = document.getElementById('portao');
+      const telaD = telaAtualTV();
+      diagGesto({
+        evento: 'gesto', seq, direcao: info.ultimo && info.ultimo.direcao,
+        portaoFechado: Boolean(portaoD && portaoD.classList.contains('fechado')),
+        modoMao: info.mao && info.mao.modo, destino: info.config && info.config.destino,
+        tela: telaD && telaD.id, selecao: SelecaoTV.ativo,
+      });
       ultimoSeqGestos = seq;
       const portao = document.getElementById('portao');
       const fechado = portao && portao.classList.contains('fechado');
-      if (!fechado && info.ultimo && info.ultimo.direcao) {
-        // Passar a mao para esquerda (como arrastar tela para esquerda) avanca de pagina (+1); direita volta (-1)
-        const delta = info.ultimo.direcao === 'esquerda' ? 1 : -1;
-        navegarPaginaRelativa(delta);
+      const maoEmInteracao = info.mao && (
+        info.mao.pressionado ||
+        info.mao.arrastando ||
+        info.mao.locomocao_ativa ||
+        info.mao.modo === 'poke' ||
+        info.mao.modo === 'grab' ||
+        info.mao.modo === 'distance_grab' ||
+        info.mao.modo === 'locomocao'
+      );
+      const destinoAndroid = (info.config && info.config.destino === 'android') || info.destino === 'android';
+      if (!fechado && !maoEmInteracao && !destinoAndroid && info.ultimo && info.ultimo.direcao) {
+        tratarGestoTV(info.ultimo.direcao);
       }
+    }
+
+    if (window.HandsISDK && typeof window.HandsISDK.atualizar === 'function') {
+      window.HandsISDK.atualizar(info);
     }
   }
 
@@ -2694,6 +2934,8 @@
         const pacote = JSON.parse(evento.data);
         if (pacote && pacote.tipo === 'estado' && pacote.dados) {
           atualizarPainel(pacote.dados);
+        } else if (pacote && pacote.tipo === 'gestos' && pacote.dados) {
+          atualizarGestos(pacote.dados);
         }
       } catch (err) {
         console.error('Falha ao decodificar pacote WS:', err);

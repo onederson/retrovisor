@@ -45,7 +45,7 @@
   const HUMOR_ROTULO = { animado: 'animado', curioso: 'curioso', tranquilo: 'tranquilo', sonolento: 'com sono', carente: 'carente' };
   const REPOUSO_MS = 120000;   // sem toque: o painel vem para o Vendel
   const DORMIR_MS = 600000;    // sem nada acontecendo: ele dorme
-  const MAX_VISIVEIS = 4;
+  const MAX_VISIVEIS = 20;   // todos os terminais trabalhando (o servidor manda no máximo 20)
 
   const secao = document.getElementById('tela-vendel');
   if (!secao) return;
@@ -91,7 +91,44 @@
   let humor = { estado: 'tranquilo', extras: [], motivo: '' };
   let vida = {};
   let especial = null, especialAte = 0; // 'ouvindo' | 'falando' | 'perguntando' | 'pensandoVoz' no Vendel principal
-  function marcarEspecial(nome, ms) { especial = nome; especialAte = nome ? Date.now() + (ms || 60000) : 0; }
+  function marcarEspecial(nome, ms) {
+    especial = nome; especialAte = nome ? Date.now() + (ms || 60000) : 0;
+    if (nome && window.GuardaOLED) window.GuardaOLED.atividade(); // ouvindo/falando: conversa conta como uso
+  }
+
+  // ---------- diretor: segura cada cena tempo bastante para ela fazer sentido ----------
+  // O Claude Code troca de estado a cada ferramenta (1 a 3 s): lendo -> pensando -> digitando...
+  // Sem isto o Vendel recomeça uma cena nova a cada segundo e parece fazer mil coisas ao mesmo tempo.
+  // Regra: cena de trabalho dura no mínimo SEGURA_TRABALHO_MS; depois ele troca para a atividade
+  // que mais aconteceu nos últimos segundos (votos que esquecem devagar). Avisos importantes cortam na hora.
+  const CORTA_NA_HORA = new Set(['precisa', 'erro', 'concluido', 'teste_ok', 'ouvindo', 'falando', 'perguntando']);
+  const SEGURA_MS = { erro: 4500, teste_ok: 3500, concluido: 3500, precisa: 1500 };
+  const SEGURA_TRABALHO_MS = 12000;
+  const CALMAS = new Set(['ocioso', 'dormindo']);
+  function escolherCena(v, crua, agora, dt) {
+    if (!v.cena) { v.cena = crua; v.cenaDesde = agora; v.votos = {}; return crua; }
+    const votos = v.votos || (v.votos = {});
+    const esquece = Math.exp(-dt / 10);
+    for (const k in votos) { votos[k] *= esquece; if (votos[k] < 0.01) delete votos[k]; }
+    if (!CORTA_NA_HORA.has(crua) && !CALMAS.has(crua)) votos[crua] = (votos[crua] || 0) + dt * (crua === 'pensando' ? 0.4 : 1); // pensando = intervalo entre ferramentas
+    if (crua === v.cena) return v.cena;
+
+    const desde = agora - v.cenaDesde;
+    const trabalhoAtual = !CORTA_NA_HORA.has(v.cena) && !CALMAS.has(v.cena);
+    const minimo = trabalhoAtual ? SEGURA_TRABALHO_MS : (SEGURA_MS[v.cena] || 0);
+    let proxima = null;
+    if (CORTA_NA_HORA.has(crua)) proxima = (crua === 'concluido' || desde >= Math.min(minimo, 800)) ? crua : null;
+    else if (desde < minimo) proxima = null;
+    else if (CALMAS.has(crua)) proxima = crua;
+    else {
+      // a atividade mais frequente ultimamente; se ainda é a atual, continua nela
+      let melhor = crua, max = -1;
+      for (const k in votos) if (votos[k] > max) { max = votos[k]; melhor = k; }
+      proxima = melhor === v.cena ? null : melhor;
+    }
+    if (proxima && proxima !== v.cena) { v.cena = proxima; v.cenaDesde = agora; }
+    return v.cena;
+  }
 
   // ---------- um Vendel num quadro ----------
   function desenhar(v, t, dt, agora, slotW, principal) {
@@ -101,9 +138,9 @@
     const ativ = v.dados && v.dados.atividade;
 
     const cx = Math.round(v.cx);
-    const cy = base;
-    const altura = Math.min(H * 0.42, slotW * 0.50, 148);
-    const s = Math.max(0.48, altura / 100);
+    const cy = Math.round(v.cy == null ? base : v.cy);
+    const altura = v.altura || Math.min(H * 0.42, slotW * 0.50, 148);
+    const s = Math.max(0.2, altura / 100);
 
     let mascara = Math.min(1, (agora - v.nasc) / 700);
     if (v.morte) mascara = Math.min(mascara, Math.max(0, 1 - (agora - v.morte) / 600));
@@ -117,24 +154,26 @@
     const transformando = principal && agora < transformandoAte;
     const cor = nivelForma === 3 ? OURO : (paletaOlho(v.dados && v.dados.cli) || G);
 
-    if (!window.VendelFisica || !window.VendelCenas || !window.VendelRender) return;
-    if (!v.rig && window.VendelFisica) v.rig = window.VendelFisica.criarRig(v.semente);
-    if (!v.rig) return;
+    // Todas as IAs aparecem como o Clawd (mascote do Claude Code), cada uma na sua cor.
+    // Sem sessão, o Vendel na forma suprema é o Claude (cor oficial).
+    const cli = (v.dados && v.dados.cli) || (nivelForma === 3 ? 'claude' : '');
+    const VB = window.VendelClawd;
+    if (!VB) return;
+    if (!v.rig) v.rig = VB.criar(v.semente);
 
-    const chave = window.VendelCenas.resolverChaveCena(sit, ativ, v);
-    const alvo = window.VendelCenas.calcularAlvoCena(v.rig, chave, {
-      t, agora, v, humor, slotW, principal, cego, forma: nivelForma, transformando, carinho, susto, achou, cor
+    const chave = escolherCena(v, VB.chaveCena(sit, ativ), agora, dt);
+    VB.atualizar(v.rig, chave, {
+      t, dt, humor, cego: principal && cego, forma: nivelForma, transformando, carinho, susto, achou, cor, cli,
+      social: v.social
     });
-    window.VendelFisica.atualizarRig(v.rig, alvo, dt, t);
-    v.cxDesenho = cx + v.rig.corpoPos.x * s;
+    const e = s * 0.88; // o boneco novo tem ~115 de altura (antena inclusa)
+    v.cxDesenho = cx + v.rig.corpoX * e;
 
     ctx.save();
     ctx.translate(cx + ox, cy + oy);
-    ctx.scale(s, s);
-    ctx.globalAlpha = (alvo && alvo.alfa != null ? alvo.alfa : 1) * mascara;
-    window.VendelRender.desenharVendel(ctx, v.rig, alvo, {
-      cor, t, agora, s, slotW, mascara, nivelForma, transformando, carinho, susto, achou
-    });
+    ctx.scale(e, e);
+    ctx.globalAlpha = mascara;
+    VB.desenhar(ctx, v.rig, { cor, t });
     ctx.restore();
   }
 
@@ -151,7 +190,7 @@
     for (const ch of id) h = (Math.imul(h, 31) + ch.charCodeAt(0)) | 0;
     const agora = Date.now();
     return { id, dados, cx: null, nasc: agora, morte: null, fase: (Math.abs(h) % 100) / 17,
-             semente: h || 7, rig: window.VendelFisica ? window.VendelFisica.criarRig(h || 7) : null, carinhoAte: 0, mostra: dados.estado, ultimoMostra: dados.estado,
+             semente: h || 7, rig: null, carinhoAte: 0, mostra: dados.estado, ultimoMostra: dados.estado,
              entrouEstadoEm: agora, sustoAte: 0, achouAte: 0, errosSeguidos: 0,
              ultimaAtividade: (dados && dados.atividade) || '',
              ativoDesde: ATIVOS.has(dados.estado) ? agora : null };
@@ -540,16 +579,7 @@
   function naTelaVendel() { return indiceTela() === indiceVendel(); }
   function irParaVendel() { secao.scrollIntoView({ behavior: 'smooth', inline: 'start' }); }
 
-  function podePular() {
-    const portao = document.getElementById('portao');
-    if (!portao || !portao.classList.contains('aberto')) return false; // PC fora: o portao manda
-    if (document.querySelector('.tela-bloqueio.ativa')) return false;
-    const seletor = document.getElementById('seletor-app');
-    if (seletor && !seletor.hidden) return false;
-    const apagar = document.getElementById('overlay-apagar-tela');
-    if (apagar && apagar.classList.contains('ativo')) return false;
-    return !naTelaVendel();
-  }
+  // Sem pulo automatico: o painel fica na tela que o dono deixou (decisao do dono).
   let toqueEnviadoEm = 0;
   const marcarToque = () => {
     ultimoToque = Date.now();
@@ -558,7 +588,6 @@
   document.addEventListener('pointerdown', marcarToque, true);
   document.addEventListener('touchstart', marcarToque, { capture: true, passive: true });
   setInterval(() => {
-    if (Date.now() - ultimoToque > REPOUSO_MS && podePular()) { irParaVendel(); ultimoToque = Date.now(); }
     conferirFaixa();
     conferirPresenca();
     if (falaEl && !falaEl.hidden && Date.now() > falaAte && especial !== 'falando') falaEl.hidden = true;
@@ -571,6 +600,7 @@
   // toque curto num Vendel = carinho; segurar = resumo do dia
   let segurar = null, inicioToque = null;
   secao.addEventListener('pointerdown', (e) => {
+    if (e.target && e.target.closest('.vendel-controle, .vendel-dock, .vendel-painel, .vendel-pergunta, .vendel-digitar')) return;
     inicioToque = { x: e.clientX, y: e.clientY, t: Date.now() };
     clearTimeout(segurar);
     segurar = setTimeout(() => { inicioToque = null; abrirPainel(); }, 650);
@@ -582,14 +612,18 @@
     clearTimeout(segurar);
     if (!inicioToque) return;
     inicioToque = null;
+    if (e.target && e.target.closest('.vendel-controle, .vendel-dock, .vendel-painel, .vendel-pergunta, .vendel-digitar')) return;
     const r = canvas.getBoundingClientRect();
     if (!r.width) return;
     const x = e.clientX - r.left - ox;
-    const tolerancia = Math.max(44, Math.min(90, ultimoSlotW * 0.4));
+    const y = e.clientY - r.top - oy;
+    const tolerancia = Math.max(30, Math.min(90, ultimoSlotW * 0.4));
     let melhor = null, dist = tolerancia;
     for (const v of vendels.values()) {
-      if (v.morte) continue;
-      const d = Math.abs((v.cxDesenho ?? v.cx) - x);
+      if (v.morte || v.cx == null) continue;
+      const meioY = (v.cy == null ? base : v.cy) - (v.altura || 60) * 0.35;
+      const dy = Math.max(0, Math.abs(meioY - y) - (v.altura || 60) * 0.45);
+      const d = Math.hypot((v.cxDesenho ?? v.cx) - x, dy);
       if (d < dist) { dist = d; melhor = v; }
     }
     if (melhor) {
@@ -614,6 +648,76 @@
     const extra = mostra === 'concluido' || mostra === 'dormindo' ? '' : ha;
     const rotuloTexto = (ativ && ROTULO[ativ]) ? ROTULO[ativ] : (ROTULO[mostra] || mostra);
     return { nome, linha: rotuloTexto + extra };
+  }
+
+  // ---------- grade: todos aparecem; com muitos, em várias linhas e menores ----------
+  const TOPO = 30;   // espaço do resumo e da hora
+  function posicionar(lista) {
+    const n = Math.max(1, lista.length);
+    const linhas = n <= 4 ? 1 : n <= 8 ? 2 : n <= 15 ? 3 : 4;
+    const cols = Math.ceil(n / linhas);
+    const slotW = W / cols;
+    const rotH = linhas > 1 ? 28 : 36;
+    const alturaLinha = linhas > 1 ? (H - TOPO) / linhas : H;
+    const altura = linhas > 1 ? Math.min(alturaLinha * 0.5, slotW * 0.5, 148) : Math.min(H * 0.42, slotW * 0.50, 148);
+    lista.forEach((v, i) => {
+      const lin = Math.floor(i / cols), col = i % cols;
+      const naLinha = Math.min(cols, n - lin * cols);
+      const alvoX = slotW * (col + 0.5) + (cols - naLinha) * slotW / 2;   // última linha fica no meio
+      const alvoY = linhas > 1 ? TOPO + alturaLinha * (lin + 1) - rotH - 4 : base;
+      v.cx = v.cx == null ? alvoX : v.cx + (alvoX - v.cx) * 0.15;
+      v.cy = v.cy == null ? alvoY : v.cy + (alvoY - v.cy) * 0.15;
+      v.altura = v.altura == null ? altura : v.altura + (altura - v.altura) * 0.15;
+      v.lin = lin; v.col = col;
+    });
+    return { linhas, cols, slotW };
+  }
+
+  // ---------- convivência: com mais de um, eles se olham, conversam e comemoram juntos ----------
+  let encontro = null;   // { a, b, inicio, ate }: dois vizinhos batendo papo
+  let proxEncontro = Date.now() + 4000;
+  const FESTA = new Set(['concluido', 'teste_ok']);
+  const PREOCUPA = new Set(['erro', 'precisa']);
+  function vizinhosDe(v, lista) {
+    return lista.filter((o) => o !== v && o.lin === v.lin && Math.abs(o.col - v.col) === 1);
+  }
+  function conviver(lista, grade, agora) {
+    for (const v of lista) v.social = null;
+    if (lista.length < 2) { encontro = null; return; }
+    const lado = (de, para) => Math.sign(para.cx - de.cx) || 1;
+    const cenaDe = (v) => (v.dados && v.dados.atividade && FESTA.has(v.dados.atividade)) ? v.dados.atividade
+      : (v.dados && v.dados.atividade === 'erro') ? 'erro' : v.mostra;
+
+    // alguém terminou ou deu erro / pediu ajuda: os vizinhos olham para ele (e comemoram se terminou)
+    for (const v of lista) {
+      const c = cenaDe(v);
+      if (!FESTA.has(c) && !PREOCUPA.has(c)) continue;
+      for (const o of vizinhosDe(v, lista)) {
+        if (o.mostra === 'dormindo' || FESTA.has(cenaDe(o)) || PREOCUPA.has(cenaDe(o))) continue;
+        o.social = FESTA.has(c) ? { olhar: lado(o, v), festa: true } : { olhar: lado(o, v), preocupado: true };
+      }
+    }
+
+    // bate-papo de tempos em tempos entre dois vizinhos que não estão ocupados com aviso
+    const livre = (v) => v.mostra !== 'dormindo' && !PREOCUPA.has(cenaDe(v)) && !FESTA.has(cenaDe(v)) && !v.social;
+    if (encontro && (agora > encontro.ate || !lista.includes(encontro.a) || !lista.includes(encontro.b)
+        || !livre(encontro.a) || !livre(encontro.b))) {
+      encontro = null;
+      proxEncontro = agora + 8000 + Math.random() * 12000;
+    }
+    if (!encontro && agora > proxEncontro) {
+      const pares = [];
+      for (const v of lista) for (const o of vizinhosDe(v, lista)) if (o.col > v.col && livre(v) && livre(o)) pares.push([v, o]);
+      if (pares.length) {
+        const [a, b] = pares[Math.floor(Math.random() * pares.length)];
+        encontro = { a, b, inicio: agora, ate: agora + 4500 + Math.random() * 3000 };
+      } else proxEncontro = agora + 5000;
+    }
+    if (encontro) {
+      const vezA = Math.floor((agora - encontro.inicio) / 1300) % 2 === 0;
+      encontro.a.social = { olhar: lado(encontro.a, encontro.b), conversa: true, vez: vezA };
+      encontro.b.social = { olhar: lado(encontro.b, encontro.a), conversa: true, vez: !vezA };
+    }
   }
 
   let visivel = false;
@@ -644,12 +748,10 @@
     const dormir = !algumAtivo && !conversando && (parado > DORMIR_MS || (madrugada && parado > REPOUSO_MS));
 
     const lista = ativos.slice(0, MAX_VISIVEIS);
-    const slotW = W / Math.max(1, lista.length);
+    const grade = posicionar(lista);
+    const slotW = grade.slotW;
     ultimoSlotW = slotW;
-    lista.forEach((v, i) => {
-      const alvo = slotW * (i + 0.5);
-      v.cx = v.cx == null ? alvo : v.cx + (alvo - v.cx) * 0.15;
-    });
+    conviver(lista, grade, relogio);
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
@@ -701,10 +803,12 @@
       if (el.lastChild.textContent !== linha) el.lastChild.textContent = linha;
       el.dataset.estado = v.mostra;
       el.style.left = `${(v.cx / W) * 100}%`;
+      el.style.top = `${Math.round(v.cy + 3)}px`;
+      el.style.maxWidth = `${Math.max(40, Math.floor(slotW - 6))}px`;
     }
     for (const [id, el] of rotulos) if (!presentes.has(id)) { el.remove(); rotulos.delete(id); }
-    const extras = ativos.length - lista.length;
-    rotulosEl.dataset.extras = extras > 0 ? `+${extras}` : '';
+    rotulosEl.dataset.extras = '';
+    rotulosEl.classList.toggle('compacto', grade.linhas > 1);
 
     if (resumoEl) {
       const n = resumo.concluidas || 0, s = resumo.trabalhando_s || 0;

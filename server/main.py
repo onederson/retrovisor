@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import cerebro, config, gestos, humor, sentidos
+from . import celular_adb, cerebro, config, gestos, humor, sentidos
 from .collectors import bloqueio, midia
 from .hub import Hub
 from .mini import Mini
@@ -23,6 +23,7 @@ except Exception:
 CFG = config.carregar()
 HUB = Hub(CFG)
 MINI = Mini(config.caminho(CFG, "cache") / "mini.json")
+gestos.GESTOS.definir_arquivo_config(config.caminho(CFG, "cache") / "gestos_config.json")
 WEB = config.RAIZ / "web"
 
 try:
@@ -35,6 +36,7 @@ except Exception as e:  # o painel funciona sem as acoes
 @asynccontextmanager
 async def ciclo(app: FastAPI):
     HUB.iniciar()
+    # rotacao: controlada pelo menu do proprio Android (vigiar_paisagem desligado a pedido)
     asyncio.get_running_loop().run_in_executor(None, cerebro.garantir_servico, CFG)  # cerebro do Vendel
     yield
     gestos.GESTOS.parar()
@@ -238,6 +240,32 @@ async def gestos_desligar(request: Request):
     return await asyncio.to_thread(gestos.GESTOS.parar)
 
 
+@app.post("/gestos/config")
+async def gestos_config(request: Request):
+    if not autorizado(request.client.host if request.client else None, _token(request)):
+        raise HTTPException(403, "token invalido")
+    try:
+        corpo = await request.json()
+    except Exception:
+        raise HTTPException(400, "json invalido")
+    if not isinstance(corpo, dict):
+        raise HTTPException(400, "corpo invalido")
+    return await asyncio.to_thread(gestos.GESTOS.configurar, corpo)
+
+
+@app.post("/gestos/simular")
+async def gestos_simular(request: Request):
+    if not autorizado(request.client.host if request.client else None, _token(request)):
+        raise HTTPException(403, "token invalido")
+    try:
+        corpo = await request.json()
+    except Exception:
+        raise HTTPException(400, "json invalido")
+    if not isinstance(corpo, dict):
+        raise HTTPException(400, "corpo invalido")
+    return await asyncio.to_thread(gestos.GESTOS.simular, corpo)
+
+
 @app.websocket("/ws")
 async def ws(sock: WebSocket):
     if not autorizado(sock.client.host if sock.client else None, _token(sock)):
@@ -264,8 +292,17 @@ async def ws(sock: WebSocket):
                     sentidos.OUVIDO.parar()
                 if sentidos.PRIVACIDADE["cego"]:
                     gestos.GESTOS.parar()
+            elif tipo == "gestos_config":
+                gestos.GESTOS.configurar(msg.get("dados") if isinstance(msg.get("dados"), dict) else msg)
+            elif tipo == "gestos_simular":
+                gestos.GESTOS.simular(msg.get("dados") if isinstance(msg.get("dados"), dict) else msg)
+            elif tipo == "diag_gesto":  # a pagina conta o que fez com cada gesto (depuracao)
+                logging.getLogger("main").info("diag_gesto %s: %s", sock.client.host if sock.client else "?",
+                         json.dumps({k: v for k, v in msg.items() if k != "tipo"}, ensure_ascii=False)[:400])
 
     leitor = asyncio.create_task(receber())
+    gestos_evento_seq = gestos.GESTOS.evento_seq
+    gestos_din_seq = gestos.GESTOS.gesto_dinamico_seq
     try:
         while not leitor.done():
             en = bloqueio.energia()
@@ -274,7 +311,10 @@ async def ws(sock: WebSocket):
             dados["energia_seq"] = en["seq"]
             dados["mini"] = MINI.snapshot()
             dados["mini"]["pc_parado_s"] = sentidos.pc_parado_s()  # presenca: teclado/mouse do PC
-            dados["gestos"] = gestos.GESTOS.info()
+            info_g = gestos.GESTOS.info(eventos_desde_seq=gestos_evento_seq)
+            gestos_evento_seq = info_g["evento_seq"]
+            gestos_din_seq = gestos.GESTOS.gesto_dinamico_seq
+            dados["gestos"] = info_g
             try:
                 dados["mini"]["humor"] = calcular_humor(dados["mini"], HUB.estado)
             except Exception:
@@ -282,17 +322,32 @@ async def ws(sock: WebSocket):
             mini_seq = MINI.seq
             gestos_seq = gestos.GESTOS.seq
             gestos_estado_atual = dados["gestos"]["estado"]
+            gestos_quadro_seq = gestos.GESTOS.quadro_seq
             await sock.send_json({"tipo": "estado", "dados": dados})
             # 1 pacote/s; energia, mini ou gesto sai na hora (~50 ms)
-            for _ in range(20):
-                await asyncio.sleep(0.05)
+            # Com gestos ligados, olha a cada 16 ms para o cursor acompanhar a camera (30 fps).
+            passo = 0.016 if gestos.GESTOS.ativo else 0.05
+            for _ in range(round(1.0 / passo)):
+                await asyncio.sleep(passo)
                 if (
                     bloqueio.energia()["seq"] != en["seq"]
                     or MINI.seq != mini_seq
-                    or gestos.GESTOS.seq != gestos_seq
                     or gestos.GESTOS.estado != gestos_estado_atual
                 ):
                     break
+                elif (
+                    # Gesto novo vai no pacote leve, na hora; montar o estado completo atrasava 1-2 s.
+                    gestos.GESTOS.seq != gestos_seq
+                    or gestos.GESTOS.quadro_seq != gestos_quadro_seq
+                    or gestos.GESTOS.evento_seq != gestos_evento_seq
+                    or gestos.GESTOS.gesto_dinamico_seq != gestos_din_seq
+                ):
+                    gestos_seq = gestos.GESTOS.seq
+                    gestos_quadro_seq = gestos.GESTOS.quadro_seq
+                    info_g = gestos.GESTOS.info(eventos_desde_seq=gestos_evento_seq)
+                    gestos_evento_seq = info_g["evento_seq"]
+                    gestos_din_seq = gestos.GESTOS.gesto_dinamico_seq
+                    await sock.send_json({"tipo": "gestos", "dados": info_g})
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:

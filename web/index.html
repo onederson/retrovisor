@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
   <title>Painel S10+ OLED</title>
-  <link rel="stylesheet" href="/static/style.css?v=27">
+  <link rel="stylesheet" href="/static/style.css?v=32">
   <link rel="manifest" href="/static/manifest.json?v=14">
   <meta name="theme-color" content="#000000">
   <link rel="icon" href="/static/icone-192.png">
@@ -33,6 +33,9 @@
       </div>
       <button class="botao-gestos" id="botao-gestos" type="button" title="Controle por gestos (câmera)" aria-label="Controle por gestos pela câmera" aria-pressed="false">
         <svg viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 11a2 2 0 0 1 4 0v3a8 8 0 0 1-8 8h-2a8 8 0 0 1-6.2-3l-2.6-3.4a2 2 0 0 1 3.1-2.5L6 14"/></svg>
+      </button>
+      <button class="botao-hands-hud" id="botao-hands-hud" type="button" title="Hands Interaction SDK (Quest 3)" aria-label="Abrir painel Hands Interaction SDK">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4"/><path d="M12 18v4"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/></svg>
       </button>
       <div class="ponto-ws desconectado" id="ponto-ws" title="WebSocket desconectado"></div>
       <button class="botao-desligar" id="botao-desligar" title="Fechar o painel">
@@ -585,7 +588,209 @@
   <!-- Overlay Preto Apagar Tela -->
   <div class="overlay-apagar-tela" id="overlay-apagar-tela"></div>
 
-  <script src="/static/app.js?v=27"></script>
-  <script src="/static/vendel.js?v=6"></script>
+  <!-- Hands Interaction SDK (Quest 3) Overlay Espacial -->
+  <div class="hands-overlay" id="hands-overlay" aria-hidden="true">
+    <svg class="hands-ray-svg" id="hands-ray-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+      <line class="hands-ray-linha" id="hands-ray-linha" x1="0" y1="0" x2="0" y2="0" />
+      <line class="hands-magnet-linha" id="hands-magnet-linha" x1="0" y1="0" x2="0" y2="0" />
+    </svg>
+    <div class="hands-cursor" id="hands-cursor" style="display: none;">
+      <div class="hands-z-anel" id="hands-z-anel">
+        <span class="hands-touch-badge" id="hands-touch-badge">POKE · LIMIT</span>
+      </div>
+      <svg class="hands-longpress-svg" viewBox="0 0 40 40">
+        <circle class="hands-longpress-fundo" cx="20" cy="20" r="16" />
+        <circle class="hands-longpress-anel" id="hands-longpress-anel" cx="20" cy="20" r="16" stroke-dasharray="100.53" stroke-dashoffset="100.53" />
+      </svg>
+      <div class="hands-pose-icone" id="hands-pose-icone"></div>
+    </div>
+    <div class="hands-ghost" id="hands-ghost" style="display: none;"></div>
+    <div class="hands-locomocao-barra" id="hands-locomocao-barra" style="display: none;">
+      <span class="hands-loc-modo" id="hands-loc-modo">LOCOMOÇÃO GATED · SNAP</span>
+      <div class="hands-loc-trilho"><div class="hands-loc-indicador" id="hands-loc-indicador"></div></div>
+      <span class="hands-loc-dica">abra a mão ✋ para sair</span>
+    </div>
+  </div>
+
+  <!-- Painel HUD Hands Interaction SDK -->
+  <aside class="hands-hud" id="hands-hud" hidden aria-label="Hands Interaction SDK HUD">
+    <div class="hands-hud-caixa">
+      <div class="hands-hud-topo">
+        <div class="hands-hud-titulo-bloco">
+          <svg class="hands-hud-icone" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4"/><path d="M12 18v4"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/></svg>
+          <span class="hands-hud-titulo">HANDS INTERACTION SDK (QUEST 3)</span>
+        </div>
+        <button class="hands-hud-fechar" id="hands-hud-fechar" type="button" aria-label="Fechar painel Hands HUD">✕</button>
+      </div>
+
+      <!-- Telemetria em tempo real -->
+      <section class="hands-hud-secao hands-hud-telemetria">
+        <div class="hands-hud-subtitulo">TELEMETRIA EM TEMPO REAL</div>
+        <div class="hands-tele-grade">
+          <div class="hands-tele-item"><span class="hands-tele-rotulo">Modo</span><span class="hands-tele-val" id="tele-modo">inativo</span></div>
+          <div class="hands-tele-item"><span class="hands-tele-rotulo">Pose</span><span class="hands-tele-val" id="tele-pose">nenhuma</span></div>
+          <div class="hands-tele-item"><span class="hands-tele-rotulo">Mão HGI</span><span class="hands-tele-val" id="tele-mao">direita</span></div>
+          <div class="hands-tele-item"><span class="hands-tele-rotulo">Z / Touch</span><span class="hands-tele-val" id="tele-z">0%</span></div>
+          <div class="hands-tele-item hands-tele-largo"><span class="hands-tele-rotulo">Último Evento</span><span class="hands-tele-val" id="tele-evento">—</span></div>
+        </div>
+      </section>
+
+      <!-- Configurações do SDK -->
+      <section class="hands-hud-secao hands-hud-config">
+        <div class="hands-hud-subtitulo">CONFIGURAÇÕES ISDK</div>
+        <div class="hands-cfg-linhas">
+          <div class="hands-cfg-linha">
+            <label for="cfg-destino-controle">Destino:</label>
+            <select id="cfg-destino-controle" class="hands-select">
+              <option value="painel">Painel Web (DOM)</option>
+              <option value="android">Android (ADB input)</option>
+            </select>
+          </div>
+          <div class="hands-cfg-linha">
+            <label for="cfg-distance-grab">Distance Grab:</label>
+            <select id="cfg-distance-grab" class="hands-select">
+              <option value="interactable_to_hand">Interactable to Hand (puxar card)</option>
+              <option value="anchor_at_hand">Anchor at Hand (vetor relativo)</option>
+              <option value="hand_to_interactable">Hand to Interactable (mão fantasma)</option>
+            </select>
+          </div>
+          <div class="hands-cfg-linha">
+            <label for="cfg-estilo-locomocao">Locomoção:</label>
+            <select id="cfg-estilo-locomocao" class="hands-select">
+              <option value="snap">Snap (troca de página)</option>
+              <option value="continuo">Contínuo (scroll horizontal)</option>
+            </select>
+          </div>
+          <div class="hands-cfg-linha">
+            <label for="cfg-mao-pref">Mão Preferida:</label>
+            <select id="cfg-mao-pref" class="hands-select">
+              <option value="auto">Auto (Mirrored HGI)</option>
+              <option value="direita">Destra (Mão Direita)</option>
+              <option value="esquerda">Canhota (Mão Esquerda)</option>
+            </select>
+          </div>
+          <div class="hands-cfg-linha">
+            <label for="cfg-som-feedback">Feedback Sonoro:</label>
+            <input type="checkbox" id="cfg-som-feedback" class="hands-checkbox" checked>
+          </div>
+        </div>
+      </section>
+
+      <!-- Guia Visual SVG (6 Cartões) -->
+      <section class="hands-hud-secao hands-hud-guia">
+        <div class="hands-hud-subtitulo">GUIA DE INTERAÇÕES E POSES</div>
+        <div class="hands-cartoes-grade">
+          <!-- Cartão 1: Ray + Pinch -->
+          <article class="hands-card">
+            <div class="hands-card-desenho">
+              <svg viewBox="0 0 120 70">
+                <circle cx="20" cy="55" r="7" stroke="var(--verde-2)" fill="none" stroke-width="2"/>
+                <line x1="25" y1="50" x2="85" y2="25" stroke="var(--verde)" stroke-width="1.8" stroke-dasharray="3 3"/>
+                <circle cx="85" cy="25" r="10" stroke="var(--verde)" fill="none" stroke-width="2"/>
+                <circle cx="85" cy="25" r="3" fill="var(--verde)"/>
+              </svg>
+            </div>
+            <div class="hands-card-info">
+              <strong>1. Ray + Pinch</strong>
+              <p>Aponte o raio virtual para o botão e junte indicador e polegar para tocar ou acionar.</p>
+            </div>
+          </article>
+
+          <!-- Cartão 2: Poke Touch Limiting -->
+          <article class="hands-card">
+            <div class="hands-card-desenho">
+              <svg viewBox="0 0 120 70">
+                <line x1="75" y1="10" x2="75" y2="60" stroke="var(--verde-escuro)" stroke-width="3"/>
+                <circle cx="75" cy="35" r="14" stroke="var(--verde)" fill="none" stroke-width="2"/>
+                <circle cx="75" cy="35" r="8" stroke="var(--verde)" fill="none" stroke-width="1.5"/>
+                <path d="M30 35 L75 35" stroke="var(--verde)" stroke-width="2.5" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div class="hands-card-info">
+              <strong>2. Poke (Touch Limit)</strong>
+              <p>Toque direto na tela virtual. Em Z ≥ 0,72 o anel trava no plano com dissociação tátil.</p>
+            </div>
+          </article>
+
+          <!-- Cartão 3: Distance Grab -->
+          <article class="hands-card">
+            <div class="hands-card-desenho">
+              <svg viewBox="0 0 120 70">
+                <rect x="75" y="18" width="34" height="34" rx="5" stroke="var(--ambar)" fill="none" stroke-width="2"/>
+                <line x1="25" y1="35" x2="75" y2="35" stroke="var(--ambar)" stroke-width="1.8" stroke-dasharray="2 2"/>
+                <circle cx="25" cy="35" r="8" stroke="var(--verde)" fill="none" stroke-width="1.8"/>
+              </svg>
+            </div>
+            <div class="hands-card-info">
+              <strong>3. Distance Grab (3 Modos)</strong>
+              <p>Engate magnético em sliders, volume e listas distantes com clone ou cartão puxado.</p>
+            </div>
+          </article>
+
+          <!-- Cartão 4: Grab Pinch/Palm -->
+          <article class="hands-card">
+            <div class="hands-card-desenho">
+              <svg viewBox="0 0 120 70">
+                <circle cx="60" cy="35" r="16" stroke="var(--verde)" fill="none" stroke-width="2"/>
+                <path d="M48 35 Q60 22 72 35 Q60 48 48 35" fill="var(--verde)" opacity="0.6"/>
+              </svg>
+            </div>
+            <div class="hands-card-info">
+              <strong>4. Grab Pinch / Palm</strong>
+              <p>Feche a mão em punho para agarrar e arrastar controles com amortecimento de peso virtual.</p>
+            </div>
+          </article>
+
+          <!-- Cartão 5: Long Press 0.5s -->
+          <article class="hands-card">
+            <div class="hands-card-desenho">
+              <svg viewBox="0 0 120 70">
+                <circle cx="60" cy="35" r="18" stroke="var(--verde-escuro)" fill="none" stroke-width="2"/>
+                <path d="M60 17 A18 18 0 1 1 42 35" stroke="var(--verde)" fill="none" stroke-width="3"/>
+                <circle cx="60" cy="35" r="4" fill="var(--verde)"/>
+              </svg>
+            </div>
+            <div class="hands-card-info">
+              <strong>5. Long Press (0,5s)</strong>
+              <p>Segure a pinça por 0,5s. O anel preenche 360° disparando menus e ações secundárias.</p>
+            </div>
+          </article>
+
+          <!-- Cartão 6: Locomoção & Joinha -->
+          <article class="hands-card">
+            <div class="hands-card-desenho">
+              <svg viewBox="0 0 120 70">
+                <path d="M25 45 L45 25 L65 45 M65 25 L85 45 L105 25" stroke="var(--verde)" fill="none" stroke-width="2" stroke-linecap="round"/>
+                <circle cx="60" cy="55" r="4" fill="var(--ambar)"/>
+              </svg>
+            </div>
+            <div class="hands-card-info">
+              <strong>6. Locomoção &amp; Joinha 👍</strong>
+              <p>Punho na zona inferior (0,25s) ativa locomoção e mão aberta sai. Joinha 👍 dispara play/pause ou carinho.</p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Bancada de Simulação Interativa -->
+      <section class="hands-hud-secao hands-hud-simulador">
+        <div class="hands-hud-subtitulo">BANCADA DE SIMULAÇÃO INTERATIVA</div>
+        <div class="hands-botoes-sim">
+          <button type="button" class="hands-btn-sim" id="btn-sim-ray">Simular Ray + Pinch</button>
+          <button type="button" class="hands-btn-sim" id="btn-sim-poke">Simular Poke (Touch Limit)</button>
+          <button type="button" class="hands-btn-sim" id="btn-sim-distance">Simular Distance Grab</button>
+          <button type="button" class="hands-btn-sim" id="btn-sim-longpress">Simular Long Press 0,5s</button>
+          <button type="button" class="hands-btn-sim" id="btn-sim-locomocao">Simular Locomoção</button>
+          <button type="button" class="hands-btn-sim" id="btn-sim-joinha">Simular Joinha 👍</button>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <script src="/static/app.js?v=32"></script>
+  <script src="/static/hands.js?v=1"></script>
+  <script src="/static/vendel-clawd.js?v=4"></script>
+  <script src="/static/vendel.js?v=19"></script>
+  <script src="/static/oled.js?v=2"></script>
 </body>
 </html>
