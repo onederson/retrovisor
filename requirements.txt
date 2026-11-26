@@ -4,6 +4,7 @@ psutil
 nvidia-ml-py
 httpx
 pycaw
+comtypes
 pytest
 winrt-runtime
 winrt-Windows.Media.Control
